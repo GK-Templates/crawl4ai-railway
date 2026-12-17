@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -14,11 +15,15 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Mapping
 from unittest import mock
+from urllib.parse import quote
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "config.upstream.yml"
+SUPERVISORD_FIXTURE = (
+    Path(__file__).resolve().parent / "fixtures" / "supervisord.upstream.conf"
+)
 
 spec = importlib.util.spec_from_file_location("render_config", ROOT / "render_config.py")
 assert spec is not None and spec.loader is not None
@@ -28,6 +33,8 @@ spec.loader.exec_module(render_config)
 TOKEN = "unit-test-api-token-do-not-log"
 SHORT_SECRET = "x" * 31
 LONG_SECRET = "y" * 32
+REDIS_PASSWORD = "s3cret/p@ss:word#99"
+REDIS_USERNAME = "acl user"
 
 
 def load_yaml(path: Path) -> dict:
@@ -85,6 +92,11 @@ class RenderConfigTests(unittest.TestCase):
         self.assertEqual(rendered["crawler"]["pool"]["max_pages"], 40)
         self._assert_no_secrets(stdout, stderr, TOKEN, LONG_SECRET)
 
+    def test_rendered_config_mode_is_0600(self) -> None:
+        self._render()
+        mode = stat.S_IMODE(self.dest.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
     def test_redis_storage_uri_injection_default_port(self) -> None:
         rendered, stdout, stderr = self._render({"REDIS_HOST": "redis.railway.internal"})
         self.assertEqual(
@@ -102,6 +114,42 @@ class RenderConfigTests(unittest.TestCase):
             rendered["rate_limiting"]["storage_uri"],
             "redis://cache.internal:6380",
         )
+
+    def test_redis_storage_uri_url_encodes_password(self) -> None:
+        rendered, stdout, stderr = self._render(
+            {
+                "REDIS_HOST": "cache.internal",
+                "REDIS_PORT": "6379",
+                "REDIS_PASSWORD": REDIS_PASSWORD,
+            }
+        )
+        encoded = quote(REDIS_PASSWORD, safe="")
+        self.assertEqual(
+            rendered["rate_limiting"]["storage_uri"],
+            f"redis://default:{encoded}@cache.internal:6379",
+        )
+        self.assertIn("redis://***@cache.internal:6379", stderr)
+        self.assertNotIn(encoded, stdout + stderr)
+        self._assert_no_secrets(stdout, stderr, REDIS_PASSWORD, TOKEN)
+
+    def test_redis_storage_uri_url_encodes_username_and_password(self) -> None:
+        rendered, stdout, stderr = self._render(
+            {
+                "REDIS_HOST": "redis.railway.internal",
+                "REDIS_USERNAME": REDIS_USERNAME,
+                "REDIS_PASSWORD": REDIS_PASSWORD,
+            }
+        )
+        encoded_user = quote(REDIS_USERNAME, safe="")
+        encoded_password = quote(REDIS_PASSWORD, safe="")
+        self.assertEqual(
+            rendered["rate_limiting"]["storage_uri"],
+            f"redis://{encoded_user}:{encoded_password}@redis.railway.internal:6379",
+        )
+        self.assertIn("redis://***@redis.railway.internal:6379", stderr)
+        self.assertNotIn(encoded_user, stdout + stderr)
+        self.assertNotIn(encoded_password, stdout + stderr)
+        self._assert_no_secrets(stdout, stderr, REDIS_PASSWORD, REDIS_USERNAME)
 
     def test_security_api_token(self) -> None:
         rendered, stdout, stderr = self._render({"CRAWL4AI_API_TOKEN": TOKEN})
@@ -158,6 +206,7 @@ class RenderConfigTests(unittest.TestCase):
             "SECRET_KEY": LONG_SECRET,
             "REDIS_HOST": "redis.internal",
             "REDIS_PORT": "6379",
+            "REDIS_PASSWORD": REDIS_PASSWORD,
             "CRAWL4AI_MAX_PAGES": "40",
             "CRAWL4AI_RATE_LIMIT": "200/minute",
             "CRAWL4AI_CORS_ORIGINS": "https://ok.example",
@@ -168,7 +217,15 @@ class RenderConfigTests(unittest.TestCase):
         second_bytes = self.dest.read_bytes()
         self.assertEqual(first, second)
         self.assertEqual(first_bytes, second_bytes)
-        self._assert_no_secrets(stderr1 + stderr2, "", TOKEN, LONG_SECRET)
+        encoded = quote(REDIS_PASSWORD, safe="")
+        self.assertEqual(
+            first["rate_limiting"]["storage_uri"],
+            f"redis://default:{encoded}@redis.internal:6379",
+        )
+        self._assert_no_secrets(
+            stderr1 + stderr2, "", TOKEN, LONG_SECRET, REDIS_PASSWORD
+        )
+        self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o600)
 
     def test_combined_production_shape(self) -> None:
         rendered, stdout, stderr = self._render(
@@ -176,22 +233,107 @@ class RenderConfigTests(unittest.TestCase):
                 "CRAWL4AI_API_TOKEN": TOKEN,
                 "SECRET_KEY": LONG_SECRET,
                 "REDIS_HOST": "redis.railway.internal",
+                "REDIS_PASSWORD": REDIS_PASSWORD,
             }
         )
+        encoded = quote(REDIS_PASSWORD, safe="")
         self.assertEqual(
             rendered["rate_limiting"]["storage_uri"],
-            "redis://redis.railway.internal:6379",
+            f"redis://default:{encoded}@redis.railway.internal:6379",
         )
         self.assertEqual(rendered["security"]["api_token"], TOKEN)
         self.assertIs(rendered["security"]["jwt_enabled"], True)
-        self._assert_no_secrets(stdout, stderr, TOKEN, LONG_SECRET)
+        self.assertIn("redis://***@redis.railway.internal:6379", stderr)
+        self._assert_no_secrets(stdout, stderr, TOKEN, LONG_SECRET, REDIS_PASSWORD)
+
+
+class SupervisordRedisTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="crawl4ai-supervisord-"))
+        self.conf = self.tmp / "supervisord.conf"
+        shutil.copyfile(SUPERVISORD_FIXTURE, self.conf)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _redis_section(self, text: str) -> str:
+        start = text.lower().index("[program:redis]")
+        rest = text[start + len("[program:redis]") :]
+        next_header = rest.find("\n[")
+        return rest if next_header < 0 else rest[:next_header]
+
+    def test_should_disable_incontainer_redis(self) -> None:
+        self.assertFalse(render_config.should_disable_incontainer_redis({}))
+        self.assertFalse(
+            render_config.should_disable_incontainer_redis({"REDIS_HOST": "localhost"})
+        )
+        self.assertFalse(
+            render_config.should_disable_incontainer_redis({"REDIS_HOST": "127.0.0.1"})
+        )
+        self.assertFalse(
+            render_config.should_disable_incontainer_redis({"REDIS_HOST": "::1"})
+        )
+        self.assertTrue(
+            render_config.should_disable_incontainer_redis(
+                {"REDIS_HOST": "redis.railway.internal"}
+            )
+        )
+
+    def test_disable_supervisord_redis_program(self) -> None:
+        self.assertTrue(render_config.disable_supervisord_redis_program(self.conf))
+        text = self.conf.read_text(encoding="utf-8")
+        redis = self._redis_section(text)
+        gunicorn = text[text.lower().index("[program:gunicorn]") :]
+        self.assertIn("autostart=false", redis)
+        self.assertIn("autorestart=false", redis)
+        self.assertNotIn("autorestart=true", redis)
+        self.assertIn("autorestart=true", gunicorn)
+        self.assertNotIn("autostart=false", gunicorn)
+        self.assertIn("command=/usr/local/bin/gunicorn", gunicorn)
+
+    def test_disable_supervisord_redis_is_idempotent(self) -> None:
+        self.assertTrue(render_config.disable_supervisord_redis_program(self.conf))
+        first = self.conf.read_text(encoding="utf-8")
+        self.assertFalse(render_config.disable_supervisord_redis_program(self.conf))
+        self.assertEqual(first, self.conf.read_text(encoding="utf-8"))
+
+    def test_disable_supervisord_redis_when_file_is_a_minus_w(self) -> None:
+        os.chmod(self.conf, 0o444)
+        self.assertTrue(render_config.disable_supervisord_redis_program(self.conf))
+        redis = self._redis_section(self.conf.read_text(encoding="utf-8"))
+        self.assertIn("autostart=false", redis)
+
+    def test_cli_keeps_local_redis_when_host_unset(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        argv = ["render_config.py", "--disable-supervisord-redis", str(self.conf)]
+        with mock.patch.object(render_config.sys, "argv", argv):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    render_config.main()
+        original = SUPERVISORD_FIXTURE.read_text(encoding="utf-8")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), original)
+        self.assertIn("keeping in-container redis-server", stderr.getvalue())
+
+    def test_cli_disables_local_redis_for_external_host(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        env = {"REDIS_HOST": "redis.railway.internal"}
+        argv = ["render_config.py", "--disable-supervisord-redis", str(self.conf)]
+        with mock.patch.object(render_config.sys, "argv", argv):
+            with mock.patch.dict(os.environ, env, clear=True):
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    render_config.main()
+        redis = self._redis_section(self.conf.read_text(encoding="utf-8"))
+        self.assertIn("autostart=false", redis)
+        self.assertIn("disabled in-container redis-server", stderr.getvalue())
+        self.assertNotIn(REDIS_PASSWORD, stdout.getvalue() + stderr.getvalue())
 
 
 class WrapperArtifactTests(unittest.TestCase):
     def test_railway_json_is_valid(self) -> None:
         path = ROOT / "railway.json"
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        # railway.json is JSON; yaml.safe_load still parses it. Confirm JSON too.
         import json
 
         parsed = json.loads(path.read_text(encoding="utf-8"))
@@ -210,6 +352,7 @@ class WrapperArtifactTests(unittest.TestCase):
         )
         self.assertIn('ENTRYPOINT ["/usr/local/bin/railway-start.sh"]', text)
         self.assertIn("USER root", text)
+        self.assertIn("command -v setpriv", text)
 
     def test_notice_attribution(self) -> None:
         notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
@@ -217,6 +360,31 @@ class WrapperArtifactTests(unittest.TestCase):
             "This product includes software developed by UncleCode (https://x.com/unclecode) as part of the Crawl4AI project (https://github.com/unclecode/crawl4ai).",
             notice,
         )
+
+    def test_railway_start_shell_syntax(self) -> None:
+        result = subprocess.run(
+            ["bash", "-n", str(ROOT / "railway-start.sh")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_railway_start_drops_privileges_and_secures_config(self) -> None:
+        text = (ROOT / "railway-start.sh").read_text(encoding="utf-8")
+        self.assertIn('APPUSER_HOME="/home/appuser"', text)
+        self.assertIn('APPUSER_NAME="appuser"', text)
+        self.assertIn("export HOME=", text)
+        self.assertIn("chown", text)
+        self.assertIn('"${APPUSER_NAME}:${APPUSER_NAME}"', text)
+        self.assertIn("chmod 0600", text)
+        self.assertIn("chmod 0755", text)
+        self.assertIn("setpriv", text)
+        self.assertIn("--reuid=", text)
+        self.assertIn("--init-groups", text)
+        self.assertIn("runuser", text)
+        self.assertIn("--disable-supervisord-redis", text)
+        self.assertNotIn("REDISPASSWORD", text)
 
     def test_railway_start_fails_closed_without_token(self) -> None:
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
@@ -239,6 +407,15 @@ class WrapperArtifactTests(unittest.TestCase):
         )
         self.assertNotEqual(empty.returncode, 0)
         self.assertIn("CRAWL4AI_API_TOKEN", empty.stderr)
+
+    def test_docs_use_redis_password_not_plugin_name_as_env(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        marketplace = (ROOT / "MARKETPLACE.md").read_text(encoding="utf-8")
+        self.assertIn("`REDIS_PASSWORD`", readme)
+        self.assertIn("`REDIS_PASSWORD`", marketplace)
+        self.assertIn("in-container", readme.lower())
+        self.assertIn("REDIS_PASSWORD=${{Redis.REDISPASSWORD}}", readme)
+        self.assertNotIn("Not written into `storage_uri`", readme)
 
 
 if __name__ == "__main__":

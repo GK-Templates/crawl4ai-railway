@@ -14,7 +14,7 @@ These production settings can only be set in `/app/config.yml`:
 
 | Setting | Upstream default | What this wrapper does |
 | --- | --- | --- |
-| `rate_limiting.storage_uri` | `memory://` | `redis://$REDIS_HOST:${REDIS_PORT:-6379}` when `REDIS_HOST` is set, so rate limits survive restarts and replicas |
+| `rate_limiting.storage_uri` | `memory://` | When `REDIS_HOST` is set: `redis://$REDIS_HOST:${REDIS_PORT:-6379}`. When `REDIS_PASSWORD` is also set: `redis://<url-encoded REDIS_USERNAME or default>:<url-encoded REDIS_PASSWORD>@$REDIS_HOST:$REDIS_PORT` so Railway's password-protected Redis can auth. Logs print a redacted URI (`redis://***@host:port`) and never the password. |
 | `security.api_token` | empty | copied from `CRAWL4AI_API_TOKEN` so `POST /token` can issue JWTs |
 | `security.jwt_enabled` | `false` | `true` when `SECRET_KEY` is set and at least 32 characters |
 | `limits.max_pages` | `100` | `CRAWL4AI_MAX_PAGES` when set |
@@ -23,7 +23,9 @@ These production settings can only be set in `/app/config.yml`:
 
 Without `CRAWL4AI_API_TOKEN`, upstream `entrypoint.sh` **silently binds loopback only**. Railway routing and `GET /health` then fail with connection reset. This wrapper **fails closed** at boot with a clear error instead.
 
-On first start the wrapper copies `/app/config.yml` to `/etc/crawl4ai/config.upstream.yml`, renders `/etc/crawl4ai/config.yml`, and replaces `/app/config.yml` with a symlink. Restarts re-read the backup, so rendering stays idempotent.
+On first start the wrapper copies `/app/config.yml` to `/etc/crawl4ai/config.upstream.yml`, renders `/etc/crawl4ai/config.yml` (owned by `appuser:appuser`, mode `0600`, directory traversable), and replaces `/app/config.yml` with a symlink. It then drops privileges to `appuser` with `HOME=/home/appuser` before exec'ing upstream `/app/entrypoint.sh`. Restarts re-read the backup, so rendering stays idempotent.
+
+When `REDIS_HOST` is a non-loopback host, the wrapper disables the in-container `redis-server` that upstream supervisord would otherwise start. That avoids a duplicate Redis process and wasted RAM on Railway. If `REDIS_HOST` is unset (or `localhost` / `127.0.0.1` / `::1`), the in-container Redis is left running as the fallback.
 
 ## Deploy on Railway
 
@@ -33,7 +35,7 @@ On first start the wrapper copies `/app/config.yml` to `/etc/crawl4ai/config.ups
 4. Generate a public HTTPS domain on the Crawl4AI service.
 5. Wait for `/health` (Playwright/Chromium cold start can take a couple of minutes; `healthcheckTimeout` is 300s).
 
-Recommended Redis wiring (names match Railway Redis):
+Recommended Redis wiring. This template reads **`REDIS_PASSWORD`** (underscore). Railway's Redis plugin still exports its password as `REDISPASSWORD`; map that plugin variable into `REDIS_PASSWORD`:
 
 ```text
 REDIS_HOST=${{Redis.REDISHOST}}
@@ -41,7 +43,7 @@ REDIS_PORT=${{Redis.REDISPORT}}
 REDIS_PASSWORD=${{Redis.REDISPASSWORD}}
 ```
 
-If your Redis service uses different variable names, point `REDIS_HOST` at its private hostname (`${{Redis.RAILWAY_PRIVATE_DOMAIN}}`) and `REDIS_PORT` at `6379`.
+If your Redis service uses different variable names, point `REDIS_HOST` at its private hostname (`${{Redis.RAILWAY_PRIVATE_DOMAIN}}`) and `REDIS_PORT` at `6379`. Do not set a container env var named `REDISPASSWORD` and expect this wrapper to read it.
 
 ## Environment variables
 
@@ -57,10 +59,10 @@ If your Redis service uses different variable names, point `REDIS_HOST` at its p
 | Variable | Example | Notes |
 | --- | --- | --- |
 | `SECRET_KEY` | `openssl rand -hex 32` | Must be **≥ 32 characters** or boot fails. Enables `security.jwt_enabled` so `POST /token` can mint JWTs. |
-| `REDIS_HOST` | `${{Redis.REDISHOST}}` | Dedicated Redis hostname. When set, rate-limit storage is Redis and the wrapper waits up to 120s for TCP. |
+| `REDIS_HOST` | `${{Redis.REDISHOST}}` | Dedicated Redis hostname. When set, rate-limit storage is Redis and the wrapper waits up to 120s for TCP. A non-loopback value also disables the in-container `redis-server`. |
 | `REDIS_PORT` | `6379` | Default 6379. |
-| `REDIS_PASSWORD` | `${{Redis.REDISPASSWORD}}` | Read by upstream for the Redis client. Not written into `storage_uri`. |
-| `REDIS_USERNAME` | (optional) | Read by upstream when the Redis ACL user is not `default`. |
+| `REDIS_PASSWORD` | `${{Redis.REDISPASSWORD}}` | Password for Railway Redis (and upstream's Redis client). When set with `REDIS_HOST`, it is URL-encoded into `rate_limiting.storage_uri`. Never logged. |
+| `REDIS_USERNAME` | (optional) | Redis ACL username. Defaults to `default` in `storage_uri` when `REDIS_PASSWORD` is set. |
 | `REDIS_TASK_TTL` | `3600` | Task-result TTL in seconds (upstream). `0` disables TTL (not recommended). |
 | `RAILWAY_SHM_SIZE_BYTES` | `1073741824` | **1 GiB** `/dev/shm`. Chromium in this image needs it; the default shm size is too small. |
 
