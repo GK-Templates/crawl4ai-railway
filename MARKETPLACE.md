@@ -38,7 +38,7 @@ Crawl4AI is an open-source, LLM-ready web crawler that turns pages into clean Ma
 
 ## About Hosting Crawl4AI
 
-Hosting Crawl4AI means running a Playwright/Chromium browser pool plus a FastAPI server. Upstream 0.9.6 is secure-by-default: without `CRAWL4AI_API_TOKEN` it binds loopback inside the container, so Railway's proxy and healthchecks never reach it. It also ignores Railway's `PORT` (listen on **11235**) and does not honor `REDIS_URL`. Several production keys — Redis rate-limit storage, `security.api_token` for `POST /token`, JWT enablement, CORS, and page caps — exist only in `/app/config.yml`. This template renders those keys at boot, fails closed if the token is missing, waits for Redis, and health-checks `GET /health`. Pair the crawler with a Redis service on the private network and set `RAILWAY_SHM_SIZE_BYTES=1073741824` so Chromium does not crash on a tiny `/dev/shm`.
+Hosting Crawl4AI means running a Playwright/Chromium browser pool plus a FastAPI server. Upstream 0.9.6 is secure-by-default: without `CRAWL4AI_API_TOKEN` it binds loopback inside the container, so Railway's proxy and healthchecks never reach it. It also ignores Railway's `PORT` (listen on **11235**) and does not honor `REDIS_URL`. Several production keys — Redis rate-limit storage, `security.api_token` for `POST /token`, JWT enablement, CORS, and page caps — exist only in `/app/config.yml`. This template renders those keys at boot (including URL-encoded `REDIS_PASSWORD` in `rate_limiting.storage_uri`), drops to `appuser`, fails closed if the token is missing, waits for Redis, disables the duplicate in-container `redis-server` when `REDIS_HOST` is an external host, and health-checks `GET /health`. Pair the crawler with a Redis service on the private network and set `RAILWAY_SHM_SIZE_BYTES=1073741824` so Chromium does not crash on a tiny `/dev/shm`.
 
 ## Common Use Cases
 
@@ -70,10 +70,11 @@ Hosting Crawl4AI means running a Playwright/Chromium browser pool plus a FastAPI
 The stock Crawl4AI image is a fine local server; it is not Railway-ready. This template is a thin wrapper, not a fork:
 
 - **Fail closed on missing token** — upstream silently loopback-binds without `CRAWL4AI_API_TOKEN`; this image exits with a clear boot error instead of a healthy container that resets every request
-- **Redis rate limits that actually apply** — `rate_limiting.storage_uri` stays `memory://` unless written into `config.yml`; when `REDIS_HOST` is set, this wrapper points it at Redis so limits survive restarts and replicas
+- **Redis rate limits that actually apply** — `rate_limiting.storage_uri` stays `memory://` unless written into `config.yml`; when `REDIS_HOST` is set, this wrapper points it at Redis (with URL-encoded `REDIS_PASSWORD` when present) so limits survive restarts and replicas. Railway Redis requires that password; the wrapper never logs it.
+- **No duplicate in-container Redis** — upstream supervisord starts a local `redis-server` even when `REDIS_HOST` is a Railway Redis hostname. This wrapper disables that program for non-loopback `REDIS_HOST`, saving RAM. Unset/`localhost` keeps the in-container fallback.
 - **JWT issuance works** — `POST /token` requires `security.api_token` in `config.yml`; the wrapper copies `CRAWL4AI_API_TOKEN` there and turns on `jwt_enabled` when `SECRET_KEY` is ≥ 32 characters
 - **Digest-pinned 0.9.6** with Railway `DOCKERFILE` builder, `/health` checks (300s), and `ON_FAILURE` restarts
-- **Does not invent `REDIS_URL` support** — documents and uses the env vars upstream actually reads (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`)
+- **Does not invent `REDIS_URL` support** — documents and uses the env vars this template and upstream actually read (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`). Railway's Redis plugin still names its password `REDISPASSWORD`; map it with `REDIS_PASSWORD=${{Redis.REDISPASSWORD}}`.
 
 ## Why Deploy Crawl4AI on Railway?
 
@@ -112,7 +113,7 @@ curl -N "$HOST/mcp/sse" \
   -H "Accept: text/event-stream"
 ```
 
-Required service variables: `PORT=11235`, `CRAWL4AI_API_TOKEN`, `RAILWAY_SHM_SIZE_BYTES=1073741824`. Wire Redis with `REDIS_HOST`, `REDIS_PORT`, and `REDIS_PASSWORD` (not `REDIS_URL`). Generate secrets with `openssl rand -hex 32`.
+Required service variables: `PORT=11235`, `CRAWL4AI_API_TOKEN`, `RAILWAY_SHM_SIZE_BYTES=1073741824`. Wire Redis with `REDIS_HOST`, `REDIS_PORT`, and `REDIS_PASSWORD` (not `REDIS_URL`, not a container var named `REDISPASSWORD`). Generate secrets with `openssl rand -hex 32`.
 
 Playground: `$HOST/playground`. MCP for Claude Code: `claude mcp add --transport sse c4ai-sse "$HOST/mcp/sse" --header "Authorization: Bearer $CRAWL4AI_API_TOKEN"`.
 
