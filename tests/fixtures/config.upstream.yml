@@ -1,0 +1,30 @@
+# Minimal stand-in for unclecode/crawl4ai 0.9.6 deploy/docker/config.yml
+app:
+  title: "Crawl4AI API"
+  version: "1.0.0"
+  host: "127.0.0.1"
+  port: 11235
+  reload: False
+  workers: 1
+
+limits:
+  max_pages: 100
+  max_depth: 5
+
+rate_limiting:
+  enabled: True
+  default_limit: "1000/minute"
+  trusted_proxies: []
+  storage_uri: "memory://"
+
+security:
+  enabled: true
+  jwt_enabled: false
+  api_token: ""
+  https_redirect: false
+  trusted_hosts: ["*"]
+  cors_allow_origins: []
+
+crawler:
+  pool:
+    max_pages: 40
