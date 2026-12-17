@@ -352,7 +352,9 @@ class WrapperArtifactTests(unittest.TestCase):
         )
         self.assertIn('ENTRYPOINT ["/usr/local/bin/railway-start.sh"]', text)
         self.assertIn("USER root", text)
-        self.assertIn("command -v setpriv", text)
+        self.assertNotIn("command -v setpriv", text)
+        self.assertNotIn("exec setpriv", text)
+        self.assertNotIn("exec runuser", text)
 
     def test_notice_attribution(self) -> None:
         notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
@@ -370,20 +372,22 @@ class WrapperArtifactTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_railway_start_drops_privileges_and_secures_config(self) -> None:
+    def test_railway_start_keeps_root_supervisord_and_secures_config(self) -> None:
         text = (ROOT / "railway-start.sh").read_text(encoding="utf-8")
         self.assertIn('APPUSER_HOME="/home/appuser"', text)
         self.assertIn('APPUSER_NAME="appuser"', text)
-        self.assertIn("export HOME=", text)
+        self.assertIn("export HOME=/home/appuser", text)
+        self.assertIn("exec bash /app/entrypoint.sh", text)
         self.assertIn("chown", text)
         self.assertIn('"${APPUSER_NAME}:${APPUSER_NAME}"', text)
         self.assertIn("chmod 0600", text)
         self.assertIn("chmod 0755", text)
-        self.assertIn("setpriv", text)
-        self.assertIn("--reuid=", text)
-        self.assertIn("--init-groups", text)
-        self.assertIn("runuser", text)
         self.assertIn("--disable-supervisord-redis", text)
+        self.assertNotIn("exec setpriv", text)
+        self.assertNotIn("exec runuser", text)
+        self.assertNotIn("command -v setpriv", text)
+        self.assertNotIn("--reuid=", text)
+        self.assertNotIn("--init-groups", text)
         self.assertNotIn("REDISPASSWORD", text)
 
     def test_railway_start_fails_closed_without_token(self) -> None:
