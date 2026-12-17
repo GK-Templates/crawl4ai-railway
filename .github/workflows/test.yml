@@ -1,0 +1,23 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python3 -m pip install --upgrade pip pyyaml
+      - name: Syntax-check railway-start.sh
+        run: bash -n railway-start.sh
+      - name: Validate railway.json
+        run: python3 -m json.tool railway.json >/dev/null
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
