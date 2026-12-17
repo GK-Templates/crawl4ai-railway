@@ -72,30 +72,13 @@ if [[ -n "${REDIS_HOST:-}" ]]; then
   done
 fi
 
-# Drop to appuser before exec'ing upstream entrypoint. Running as root leaves
-# HOME=/root, and gunicorn/crawl4ai then fail with PermissionError on
-# /root/.crawl4ai and /root/.gunicorn. unclecode/crawl4ai:0.9.6 is
-# python:3.12-slim-bookworm, which ships util-linux (setpriv, runuser, su).
-# Prefer setpriv: it execs without PAM and preserves the environment we set.
-export HOME="${APPUSER_HOME}"
-export USER="${APPUSER_NAME}"
-export LOGNAME="${APPUSER_NAME}"
-
-exec_as_appuser() {
-  if command -v setpriv >/dev/null 2>&1; then
-    log "dropping privileges to ${APPUSER_NAME} via setpriv (HOME=${HOME})"
-    exec setpriv --reuid="${APPUSER_NAME}" --regid="${APPUSER_NAME}" --init-groups -- "$@"
-  fi
-  if command -v runuser >/dev/null 2>&1; then
-    log "dropping privileges to ${APPUSER_NAME} via runuser (HOME=${HOME})"
-    exec runuser --preserve-environment -u "${APPUSER_NAME}" -- "$@"
-  fi
-  if command -v su >/dev/null 2>&1; then
-    log "dropping privileges to ${APPUSER_NAME} via su (HOME=${HOME})"
-    exec su -s /bin/bash "${APPUSER_NAME}" -c \
-      'export HOME=/home/appuser USER=appuser LOGNAME=appuser; exec bash /app/entrypoint.sh'
-  fi
-  die "cannot drop privileges to ${APPUSER_NAME}: setpriv, runuser, and su are all missing"
-}
-
-exec_as_appuser bash /app/entrypoint.sh
+# Supervisord must start as root so it can reopen /dev/stdout and /dev/stderr
+# for child program log files (stdout_logfile=/dev/stdout). Dropping to
+# appuser with setpriv/runuser before /app/entrypoint.sh yields:
+#   spawnerr: unknown error making dispatchers for 'gunicorn': EACCES
+# Gunicorn still runs as appuser via user=appuser in supervisord.conf.
+# HOME=/home/appuser so gunicorn/crawl4ai write ~/.crawl4ai and ~/.gunicorn
+# under appuser's home instead of /root.
+export HOME=/home/appuser
+log "starting supervisord as root (HOME=${APPUSER_HOME}); gunicorn runs as ${APPUSER_NAME}"
+exec bash /app/entrypoint.sh

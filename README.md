@@ -23,7 +23,7 @@ These production settings can only be set in `/app/config.yml`:
 
 Without `CRAWL4AI_API_TOKEN`, upstream `entrypoint.sh` **silently binds loopback only**. Railway routing and `GET /health` then fail with connection reset. This wrapper **fails closed** at boot with a clear error instead.
 
-On first start the wrapper copies `/app/config.yml` to `/etc/crawl4ai/config.upstream.yml`, renders `/etc/crawl4ai/config.yml` (owned by `appuser:appuser`, mode `0600`, directory traversable), and replaces `/app/config.yml` with a symlink. It then drops privileges to `appuser` with `HOME=/home/appuser` before exec'ing upstream `/app/entrypoint.sh`. Restarts re-read the backup, so rendering stays idempotent.
+On first start the wrapper copies `/app/config.yml` to `/etc/crawl4ai/config.upstream.yml`, renders `/etc/crawl4ai/config.yml` (owned by `appuser:appuser`, mode `0600`, directory traversable), and replaces `/app/config.yml` with a symlink. It then sets `HOME=/home/appuser` and execs upstream `/app/entrypoint.sh` as root so supervisord can reopen `/dev/stdout`. Gunicorn still runs as `appuser` via `user=appuser` in `supervisord.conf`. Restarts re-read the backup, so rendering stays idempotent.
 
 When `REDIS_HOST` is a non-loopback host, the wrapper disables the in-container `redis-server` that upstream supervisord would otherwise start. That avoids a duplicate Redis process and wasted RAM on Railway. If `REDIS_HOST` is unset (or `localhost` / `127.0.0.1` / `::1`), the in-container Redis is left running as the fallback.
 
